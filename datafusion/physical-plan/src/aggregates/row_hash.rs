@@ -1607,4 +1607,186 @@ mod tests {
 
         Ok(())
     }
+
+    /// Reproduces the "byte array offset overflow" panic in
+    /// GroupedHashAggregateStream when a Partial-mode aggregate with large
+    /// per-group state (approx_distinct → 16 KB HLL) accumulates >131k groups.
+    ///
+    /// The panic occurs at:
+    ///   emit(EmitTo::All)
+    ///     → GroupsAccumulatorAdapter::state()
+    ///       → ScalarValue::iter_to_array()
+    ///         → BinaryBuilder::append_value()
+    ///           → next_offset() exceeds i32::MAX
+    ///           → panic!("byte array offset overflow")
+    ///
+    /// This only manifests in AggregateMode::Partial (the `state()` path)
+    /// because `evaluate()` returns a u64 (8 bytes per group) which never
+    /// overflows. Partial mode is used in distributed execution (multi-partition
+    /// with Partial → FinalPartitioned split).
+    ///
+    /// Threshold: 131,072 groups × 16,384 bytes/group = i32::MAX bytes.
+    /// This test uses 200,000 groups → 3.2 GB total → guaranteed overflow.
+    #[tokio::test]
+    #[should_panic(expected = "byte array offset overflow")]
+    async fn test_partial_approx_distinct_offset_overflow() {
+        use datafusion_functions_aggregate::approx_distinct::approx_distinct_udaf;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("group_key", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+
+        // 200k distinct groups. Each group's HLL state = 16,384 bytes.
+        // Total state at emit = 200,000 × 16,384 = 3.2 GB > i32::MAX (2.1 GB).
+        let num_groups: i64 = 200_000;
+        let num_rows: i64 = 400_000; // 2 rows per group on average
+
+        let group_keys: Vec<i64> = (0..num_rows).map(|i| i % num_groups).collect();
+        let values: Vec<i64> = (0..num_rows).collect();
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(group_keys)),
+                Arc::new(Int64Array::from(values)),
+            ],
+        )
+        .unwrap();
+
+        // Use a large memory pool so EmitEarly doesn't fire before all groups
+        // accumulate (we want the Final Flush path to trigger the overflow).
+        let runtime = RuntimeEnvBuilder::default()
+            .with_memory_limit(20 * 1024 * 1024 * 1024, 1.0) // 20 GB
+            .build_arc()
+            .unwrap();
+
+        let task_ctx = TaskContext::default().with_runtime(runtime);
+
+        let input = Arc::new(TestMemoryExec::try_new(
+            &[vec![batch]],
+            Arc::clone(&schema),
+            None,
+        ).unwrap());
+
+        // Build approx_distinct(value) grouped by group_key, in PARTIAL mode.
+        // Partial mode calls acc.state() (returns 16 KB Binary per group)
+        // instead of acc.evaluate() (returns 8-byte u64).
+        let group_by = PhysicalGroupBy::new_single(vec![(
+            col("group_key", &schema).unwrap(),
+            "group_key".to_string(),
+        )]);
+
+        let agg_expr = AggregateExprBuilder::new(
+            approx_distinct_udaf(),
+            vec![col("value", &schema).unwrap()],
+        )
+        .schema(Arc::clone(&schema))
+        .alias("approx_distinct")
+        .build()
+        .unwrap();
+
+        let aggregate_exec = Arc::new(
+            AggregateExec::try_new(
+                AggregateMode::Partial,
+                group_by,
+                vec![Arc::new(agg_expr)],
+                vec![None], // no filter
+                input,
+                schema,
+            )
+            .unwrap(),
+        );
+
+        // Execute. On stock DF 54 this panics with "byte array offset overflow"
+        // because emit(EmitTo::All) packs 200k × 16KB = 3.2 GB into one BinaryArray.
+        let _result = crate::collect(aggregate_exec, Arc::new(task_ctx))
+            .await
+            .unwrap();
+    }
+
+    /// Reproduces the same overflow via the EmitEarly (OOM) path.
+    ///
+    /// Uses a constrained memory pool so that the hash table fills up while
+    /// >131k groups are accumulated. The EmitEarly code then computes:
+    ///   n = group_count / batch_size * batch_size ≈ group_count
+    /// and calls emit(EmitTo::First(n)) with n > 131k → same overflow.
+    ///
+    /// The pool must be large enough to accumulate >131k groups (>2.1 GB of
+    /// HLL state) but small enough to reject before all 200k groups fit.
+    /// 131k groups × 16 KB = 2.1 GB; 200k groups × 16 KB = 3.2 GB.
+    /// A 3 GB pool hits pressure around 180k groups → n ≈ 180k → overflow.
+    #[tokio::test]
+    #[should_panic(expected = "byte array offset overflow")]
+    async fn test_partial_approx_distinct_emit_early_overflow() {
+        use datafusion_functions_aggregate::approx_distinct::approx_distinct_udaf;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("group_key", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+
+        // 200k distinct groups, plenty of rows to trigger OOM mid-input
+        let num_groups: i64 = 200_000;
+        let num_rows: i64 = 600_000; // 3 rows per group
+
+        let group_keys: Vec<i64> = (0..num_rows).map(|i| i % num_groups).collect();
+        let values: Vec<i64> = (0..num_rows).collect();
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(group_keys)),
+                Arc::new(Int64Array::from(values)),
+            ],
+        )
+        .unwrap();
+
+        // Pool of 3 GB: enough to accumulate >131k groups (triggers overflow)
+        // but not enough for all 200k groups (triggers EmitEarly mid-input).
+        let runtime = RuntimeEnvBuilder::default()
+            .with_memory_limit(3 * 1024 * 1024 * 1024, 1.0)
+            .build_arc()
+            .unwrap();
+
+        let task_ctx = TaskContext::default().with_runtime(runtime);
+
+        let input = Arc::new(TestMemoryExec::try_new(
+            &[vec![batch]],
+            Arc::clone(&schema),
+            None,
+        ).unwrap());
+
+        let group_by = PhysicalGroupBy::new_single(vec![(
+            col("group_key", &schema).unwrap(),
+            "group_key".to_string(),
+        )]);
+
+        let agg_expr = AggregateExprBuilder::new(
+            approx_distinct_udaf(),
+            vec![col("value", &schema).unwrap()],
+        )
+        .schema(Arc::clone(&schema))
+        .alias("approx_distinct")
+        .build()
+        .unwrap();
+
+        let aggregate_exec = Arc::new(
+            AggregateExec::try_new(
+                AggregateMode::Partial,
+                group_by,
+                vec![Arc::new(agg_expr)],
+                vec![None],
+                input,
+                schema,
+            )
+            .unwrap(),
+        );
+
+        // Execute. EmitEarly fires when pool fills at ~180k groups.
+        // n = 180000 / 8192 * 8192 = 176128 → 176k × 16 KB = 2.9 GB > i32::MAX → panic.
+        let _result = crate::collect(aggregate_exec, Arc::new(task_ctx))
+            .await
+            .unwrap();
+    }
 }
